@@ -9270,7 +9270,7 @@ UEsDBBQAAAAIAAAAIQA8xY0PJwIAAHkVAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbM2YS28aMRSF95Xy
   var PACKAGE_LEASE_CALC_INPUT_FIELDS=[["Equipment cost","TractorEquipCosts"],["Monthly payment","LeaseMonthlyPay"],["Lease start date","LeaseStartDate"]];
   var PACKAGE_LEASE_CALC_OUTPUT_FIELDS=[["# of months","LeaseNumberofMonths"],["Lease end date","LeaseEndDate"]];
   var PACKAGE_LEASE_PAYMENT_FIELDS=[["Bi-monthly payment","LeaseBiMonthlyPay"],["Down payment","TractorDownPay"],["Balloon payment","TractorBalloonPay"],["Equipment balance","TractorBalance"],["Trailer cost per month","TrailerCostPerMonth"]];
-  var PACKAGE_TOP_MANUAL_FIELDS=[["Full SSN","SSN","text"]];
+  var PACKAGE_TOP_MANUAL_FIELDS=[["Full SSN (auto-filled from Drivers!O)","SSN","password"]];
   var PACKAGE_DEFAULT_ZERO_FIELDS={TractorDownPay:true,TractorBalloonPay:true,TractorBalance:true,TrailerCostPerMonth:true};
   var PACKAGE_OPTIONAL_EMPTY_FIELDS={MiddleName:true,Suffix:true};
   var PACKAGE_FIELD_LABELS={FirstName:"First name",MiddleName:"Middle name",LastName:"Last name",Suffix:"Suffix",DriverAddress:"Address",DriverCity:"City",DriverState:"State",DriverZip:"Zip",DriverPhone:"Phone",DOB:"Date of birth",SSN:"Full SSN",DriverEmailaddress:"Email",CDLNumber:"CDL #",CDLExpDate:"CDL expiration",CDLIssueState:"CDL issuing state",YOR:"Years OTR",MedicalExpDate:"Medical exp date",TransitCompanyName:"Transit company",TransitDrugTestDate:"Drug testing policy date",TransitDot:"Transit DOT #",TransitMC:"Transit MC #",TransitEINNumber:"Transit EIN",DriverCompanyName:"Driver company",DriverCompanyEIN:"Driver company EIN",DriverDOT:"Driver DOT #",DriverMC:"Driver MC #",TractorUnitNumber:"Unit #",TractorYear:"Tractor year",TractorMake:"Tractor make",TractorPlate:"Plate #",TractorColor:"Color",TractorVin:"VIN #",LeaseStartDate:"Lease start date",LeaseEndDate:"Lease end date",LeaseNumberofMonths:"# of months",LeaseBiMonthlyPay:"Bi-monthly payment",LeaseMonthlyPay:"Monthly payment",TractorEquipCosts:"Equipment cost",TractorDownPay:"Down payment",TractorBalloonPay:"Balloon payment",TractorBalance:"Equipment balance",TrailerCostPerMonth:"Trailer cost per month"};
@@ -9291,6 +9291,89 @@ UEsDBBQAAAAIAAAAIQA8xY0PJwIAAHkVAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbM2YS28aMRSF95Xy
   ];
   var packageValues=blankPackageValues();
   var packageLeaseLastAutoMonths="", packageLeaseLastAutoEnd="";
+  // Only the currently selected driver's full SSN is requested from the live workbook.
+  // Do not add full SSNs to S365.coverLookups, shared config, or the fleet fast-start cache.
+  var packageSsnRequestSerial=0, packageSsnLoading=false;
+  var packageSsnStatus="Select a driver to auto-fill SSN from Fleet Master.";
+
+  function packageSsnUpdateUi(updateInput){
+    var input=document.getElementById("pkg-SSN");
+    if(updateInput!==false && input) input.value=packageValues.SSN||"";
+    var status=document.getElementById("pkg-ssn-status");
+    if(status) status.textContent=packageSsnStatus;
+    var download=document.getElementById("pkg-download-btn");
+    if(download){ download.disabled=packageSsnLoading; download.textContent=packageSsnLoading?"Loading SSN…":"Download selected Word docs"; }
+  }
+  function packageSsnClear(){
+    packageSsnRequestSerial++;
+    packageSsnLoading=false;
+    packageValues.SSN="";
+    packageSsnStatus="Select a driver to auto-fill SSN from Fleet Master.";
+    packageSsnUpdateUi();
+  }
+  function packageColumnLetter(idx){
+    var out="";
+    for(idx++;idx>0;idx=Math.floor((idx-1)/26)) out=String.fromCharCode(65+(idx-1)%26)+out;
+    return out;
+  }
+  function packageReadLiveDriversRange(address){
+    // Never rely on the browser's remembered roster for a full SSN.
+    if(!S365 || !S365.signedIn || !S365.driveId || !S365.item) return Promise.reject(new Error("Sign in and refresh Fleet Master first"));
+    var path="/drives/"+S365.driveId+"/items/"+S365.item+"/workbook/worksheets('Drivers')/range(address='"+encodeURIComponent(address)+"')?$select=values";
+    return graph(path,null,"reading selected driver's data").then(function(r){
+      if(!r || r.__notfound || !Array.isArray(r.values)) throw new Error("Drivers worksheet could not be read");
+      return r.values;
+    });
+  }
+  function packageReadSelectedDriverSsn(driver){
+    // Use the driver's stable Driver ID, not the row number from a possibly stale cache.
+    var driverId=String((driver&&(driver.id||driver.driverId))||"").trim().toLowerCase();
+    if(!driverId) return Promise.reject(new Error("Selected driver has no Driver ID"));
+    return packageReadLiveDriversRange("A1:N1").then(function(rows){
+      var headers=rows[0]||[], idx=-1;
+      for(var i=0;i<headers.length;i++){
+        var h=String(headers[i]==null?"":headers[i]).toLowerCase().replace(/[^a-z0-9]/g,"");
+        if(h==="driverid"){ idx=i; break; }
+      }
+      if(idx<0) throw new Error("Driver ID column not found");
+      var col=packageColumnLetter(idx);
+      return packageReadLiveDriversRange(col+"2:"+col+"2000").then(function(ids){
+        var matches=[];
+        for(var i=0;i<ids.length;i++) if(String((ids[i]||[])[0]||"").trim().toLowerCase()===driverId) matches.push(i+2);
+        if(matches.length!==1) throw new Error(matches.length?"Duplicate Driver IDs found":"Driver ID not found in the live workbook");
+        // Read only column O for the verified row; never load all drivers' full SSNs into the UI cache.
+        return packageReadLiveDriversRange("O"+matches[0]).then(function(cells){
+          var raw=String(((cells[0]||[])[0])==null?"":cells[0][0]).trim();
+          var digits=raw.replace(/\D/g,"");
+          if(digits.length!==9) throw new Error("Drivers column O does not contain a valid 9-digit SSN for this driver");
+          return digits;
+        });
+      });
+    });
+  }
+  function packageSsnAutofill(driver){
+    var request=++packageSsnRequestSerial;
+    packageValues.SSN="";
+    packageSsnLoading=true;
+    packageSsnStatus="Retrieving SSN from the live Drivers tab…";
+    packageSsnUpdateUi();
+    packageReadSelectedDriverSsn(driver).then(function(digits){
+      if(request!==packageSsnRequestSerial || packageOverlay.classList.contains("hidden")) return;
+      packageValues.SSN=formatPackageSsn(digits);
+      packageSsnLoading=false;
+      packageSsnStatus="Auto-filled from Drivers!O. Hidden by default; you may edit it.";
+      packageSsnUpdateUi();
+    }).catch(function(error){
+      if(request!==packageSsnRequestSerial || packageOverlay.classList.contains("hidden")) return;
+      packageValues.SSN="";
+      packageSsnLoading=false;
+      // Do not log SSNs, response payloads, or workbook rows to the console.
+      var reason=(error&&error.message)||"Live lookup unavailable";
+      if(reason.length>125) reason="Live lookup unavailable";
+      packageSsnStatus="Could not auto-fill ("+reason+"). Enter SSN manually if needed.";
+      packageSsnUpdateUi();
+    });
+  }
 
   function defaultPackageTemplateIds(type){ return PACKAGE_TEMPLATES.filter(function(t){return t.type===type;}).map(function(t){return t.id;}); }
   function blankPackageValues(){
@@ -9312,8 +9395,8 @@ UEsDBBQAAAAIAAAAIQA8xY0PJwIAAHkVAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbM2YS28aMRSF95Xy
     if(t){ packageValues.packageType=t.type; packageValues.selectedTemplates=[t.id]; }
     renderDriverPackage();
   }
-  function closeDriverPackage(){ packageOverlay.classList.add("hidden"); packageOverlay.setAttribute("aria-hidden","true"); document.body.style.overflow=""; packageValues=blankPackageValues(); packageLeaseLastAutoMonths=""; packageLeaseLastAutoEnd=""; packageManualOpen=false; if(packageBody) packageBody.textContent=""; }
-  function resetPackageValues(){ packageValues=blankPackageValues(); packageLeaseLastAutoMonths=""; packageLeaseLastAutoEnd=""; packageManualOpen=false; }
+  function closeDriverPackage(){ packageOverlay.classList.add("hidden"); packageOverlay.setAttribute("aria-hidden","true"); document.body.style.overflow=""; packageSsnClear(); packageValues=blankPackageValues(); packageLeaseLastAutoMonths=""; packageLeaseLastAutoEnd=""; packageManualOpen=false; if(packageBody) packageBody.textContent=""; }
+  function resetPackageValues(){ packageSsnClear(); packageValues=blankPackageValues(); packageLeaseLastAutoMonths=""; packageLeaseLastAutoEnd=""; packageManualOpen=false; }
   function packageDate(v){ var raw=String(v==null?"":v).trim(); var iso=expDateISO(raw); if(!iso) return raw; var p=iso.split("-"); return Number(p[1])+"/"+Number(p[2])+"/"+p[0]; }
   function packageDatePlusMonths(v,months){
     var d=expParseDate(v), count=Math.max(0,Math.floor(Number(months)||0));
@@ -9372,6 +9455,7 @@ UEsDBBQAAAAIAAAAIQA8xY0PJwIAAHkVAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbM2YS28aMRSF95Xy
     packageValues.CDLExpDate=packageDate(d.cdlExp)||packageValues.CDLExpDate;
     packageValues.MedicalExpDate=packageDate(d.medicalExp)||packageValues.MedicalExpDate;
     packageValues.YOR=d.yearsOtr||packageValues.YOR;
+    packageSsnAutofill(d);
     if(rec.authority) applyPackageAuthority(authorityDetailsByName(rec.authority)||{authority:rec.authority,dot:rec.dot});
     if(rec.truck) applyPackageTruck(truckDetailsByUnit(rec.truck)||{unit:rec.truck});
   }
@@ -9435,8 +9519,19 @@ UEsDBBQAAAAIAAAAIQA8xY0PJwIAAHkVAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbM2YS28aMRSF95Xy
   }
   function packageInputField(label,key,type,wide){
     var inp=el("input",{type:type||"text",id:"pkg-"+key}); inp.value=packageValues[key]||"";
+    if(key==="SSN"){
+      inp.type="password";
+      inp.setAttribute("autocomplete","off");
+      inp.setAttribute("spellcheck","false");
+    }
     inp.addEventListener("input",function(){
       packageValues[key]=inp.value;
+      if(key==="SSN"){
+        packageSsnRequestSerial++; // Manual changes must not be overwritten by a pending lookup.
+        packageSsnLoading=false;
+        packageSsnStatus="SSN manually edited. This field clears when you close the generator.";
+        packageSsnUpdateUi(false);
+      }
       if(key==="TractorEquipCosts" || key==="LeaseMonthlyPay") recalculatePackageLeaseTerms(true);
     });
     if(PACKAGE_CURRENCY_FIELDS[key]){
@@ -9448,12 +9543,21 @@ UEsDBBQAAAAIAAAAIQA8xY0PJwIAAHkVAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbM2YS28aMRSF95Xy
     }else if(key==="SSN"){
       inp.addEventListener("blur",function(){ var v=formatPackageSsn(inp.value); if(v){ inp.value=v; packageValues[key]=v; } });
     }
-    return coverField(label, inp, wide?"wide":"");
+    var wrapper=coverField(label, inp, wide?"wide":"");
+    if(key==="SSN"){
+      wrapper.appendChild(el("button",{type:"button",class:"btn small",text:"Show SSN",onclick:function(){
+        var visible=inp.type==="text";
+        inp.type=visible?"password":"text";
+        this.textContent=visible?"Show SSN":"Hide SSN";
+      }}));
+      wrapper.appendChild(el("p",{id:"pkg-ssn-status",class:"note",style:"margin:2px 0 0",text:packageSsnStatus}));
+    }
+    return wrapper;
   }
   function packageSelectField(label,key,arr,getValue,getLabel,apply){
     var sel=el("select",{id:"pkg-"+key}); sel.appendChild(el("option",{value:"",text:"— pick —"}));
     (arr||[]).forEach(function(item){ var val=getValue(item)||""; if(!val) return; var o=el("option",{value:val,text:getLabel(item)||val}); if(val===packageValues[key]) o.selected=true; sel.appendChild(o); });
-    sel.addEventListener("change",function(){ packageValues[key]=sel.value; var item=(arr||[]).filter(function(x){return String(getValue(x)||"")===String(sel.value);})[0]; if(item && apply) apply(item); renderDriverPackage(); });
+    sel.addEventListener("change",function(){ packageValues[key]=sel.value; var item=(arr||[]).filter(function(x){return String(getValue(x)||"")===String(sel.value);})[0]; if(item && apply) apply(item); else if(key==="driverPick") packageSsnClear(); renderDriverPackage(); });
     return coverField(label,sel);
   }
   function renderPackageTypePicker(){
@@ -9507,7 +9611,7 @@ UEsDBBQAAAAIAAAAIQA8xY0PJwIAAHkVAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbM2YS28aMRSF95Xy
     PACKAGE_TOP_MANUAL_FIELDS.forEach(function(f){ grid.appendChild(packageInputField(f[0],f[1],f[2]||"text",f[3])); });
     PACKAGE_LEASE_PAYMENT_FIELDS.forEach(function(f){ grid.appendChild(packageInputField(f[0],f[1])); });
     panel.appendChild(grid);
-    panel.appendChild(el("p",{class:"note pkg-manual-footnote",text:"SSN clears after closing. Zero-payment fields default to $0.00 but can be changed."}));
+    panel.appendChild(el("p",{class:"note pkg-manual-footnote",text:"Full SSN is read only for the selected driver and clears when the generator closes; it is not saved in the Fleet cache. Zero-payment fields default to $0.00 but can be changed."}));
     return panel;
   }
   function renderDriverPackage(){
@@ -9535,7 +9639,7 @@ UEsDBBQAAAAIAAAAIQA8xY0PJwIAAHkVAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbM2YS28aMRSF95Xy
     ));
     packageBody.appendChild(renderLeasePaymentPanel());
     packageBody.appendChild(renderTemplateChoices());
-    packageBody.appendChild(el("div",{class:"pkg-sensitive"}, el("p",{class:"note",text:"Transit company auto-fills from the selected driver/current assignment. Driver company is chosen separately because it may not match the current transit company. SSN is shown above because it cannot auto-fill and clears after closing. DOB, cell, email, address, and OTR can auto-fill from the Drivers tab when those columns exist."})));
+    packageBody.appendChild(el("div",{class:"pkg-sensitive"}, el("p",{class:"note",text:"Transit company auto-fills from the selected driver/current assignment. Driver company is chosen separately because it may not match the current transit company. Full SSN auto-fills from the LIVE Drivers tab (column O) after selecting a driver, and is masked; manual entry remains available when offline. DOB, cell, email, address, and OTR can also auto-fill from the Drivers tab."})));
     packageBody.appendChild(el("div",{class:"manual-toggle"}, el("button",{class:"btn small",text:(packageManualOpen?"Hide details / Manual Fields":"Show details / Manual Fields"),onclick:function(){ capturePackageFields(); packageManualOpen=!packageManualOpen; renderDriverPackage(); }})));
     if(packageManualOpen){
       var manual=el("div",{class:"manual-fields"});
@@ -9546,7 +9650,8 @@ UEsDBBQAAAAIAAAAIQA8xY0PJwIAAHkVAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbM2YS28aMRSF95Xy
       section("Tractor", [["Unit #","TractorUnitNumber"],["Year","TractorYear"],["Make","TractorMake"],["Plate #","TractorPlate"],["Color","TractorColor"],["VIN #","TractorVin","text",true]]);
       packageBody.appendChild(manual);
     }
-    packageBody.appendChild(el("div",{class:"pkg-actions"}, el("button",{class:"btn primary",text:"Download selected Word docs",onclick:function(){ capturePackageFields(); downloadDriverPackageDocx(); }})));
+    packageBody.appendChild(el("div",{class:"pkg-actions"}, el("button",{id:"pkg-download-btn",class:"btn primary",text:packageSsnLoading?"Loading SSN…":"Download selected Word docs",onclick:function(){ capturePackageFields(); downloadDriverPackageDocx(); }})));
+    packageSsnUpdateUi();
   }
   function b64ToUint8(base64){ var bin=atob(base64.replace(/\s+/g,"")), len=bin.length, arr=new Uint8Array(len); for(var i=0;i<len;i++) arr[i]=bin.charCodeAt(i); return arr; }
   function xmlValue(v){ return String(v==null?"":v).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/\"/g,"&quot;"); }
@@ -9930,6 +10035,8 @@ UEsDBBQAAAAIAAAAIQA8xY0PJwIAAHkVAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbM2YS28aMRSF95Xy
   }
   function packageBaseFileName(){ return [packageValues.LastName||"Driver", packageValues.FirstName||"", packageValues.TractorUnitNumber?("Unit "+packageValues.TractorUnitNumber):""].filter(Boolean).join(" ") || "Driver Package"; }
   function downloadDriverPackageDocx(){
+    if(packageSsnLoading){ window.alert("The selected driver's SSN is still loading from Fleet Master. Finish the lookup or enter it manually before downloading."); return; }
+    if(packageValues.SSN && digitsOnly(packageValues.SSN).length!==9){ window.alert("The SSN must have 9 digits. Correct it before generating documents."); return; }
     if(typeof JSZip==="undefined"){ window.alert("The Word package tool did not load yet. Check internet/CDN access and try again."); return; }
     var selected=selectedPackageTemplates();
     if(!selected.length){ window.alert("Pick at least one document to generate."); return; }
